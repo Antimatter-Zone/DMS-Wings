@@ -1,0 +1,415 @@
+diff --git a/upstream/README.md b/patched/README.md
+index f7b7136..f3c8439 100644
+--- a/upstream/README.md
++++ b/patched/README.md
+@@ -2,6 +2,11 @@
+ 
+ This is the maintained DarkMatterServers fork of Pterodactyl Wings. It is pinned to upstream `v1.13.5` and adds fail-closed exact-UUID shared NVIDIA GPU assignment, cached telemetry, and verified-only container attribution. Unassigned servers keep the upstream runtime path.
+ 
++The vendored runtime is reproducible from the pinned upstream commit and the
++ordered patch series under [`dms/patches`](./dms/patches). Both pristine
++upstream files and the complete replayed result have explicit manifests; see
++[`UPSTREAM.md`](./UPSTREAM.md) before refreshing the fork.
++
+ ## DMS navigation
+ 
+ - [Fork provenance and refresh procedure](./UPSTREAM.md)
+diff --git a/upstream/environment/config.go b/patched/environment/config.go
+index 8ed5625..2b2cb47 100644
+--- a/upstream/environment/config.go
++++ b/patched/environment/config.go
+@@ -10,6 +10,7 @@ type Settings struct {
+ 	Limits      Limits
+ 	Labels      map[string]string
+ 	GPU         *GPUConfiguration
++	Network     *ManagedNetworkConfiguration
+ }
+ 
+ // GPUConfiguration describes the single physical GPU exposed to a server.
+@@ -22,6 +23,13 @@ type GPUConfiguration struct {
+ 	MinHeadroomMiB  *uint64 `json:"min_headroom_mib,omitempty"`
+ }
+ 
++// ManagedNetworkConfiguration selects an administrator-controlled Docker
++// network profile. Wings recognizes only compiled, reviewed profiles and never
++// accepts an arbitrary Docker network name from a server configuration.
++type ManagedNetworkConfiguration struct {
++	Profile string `json:"profile"`
++}
++
+ // Defines the actual configuration struct for the environment with all of the settings
+ // defined within it.
+ type Configuration struct {
+@@ -100,6 +108,18 @@ func (c *Configuration) GPU() *GPUConfiguration {
+ 	return &gpu
+ }
+ 
++// Network returns a defensive copy of the managed network assignment, if any.
++func (c *Configuration) Network() *ManagedNetworkConfiguration {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++
++	if c.settings.Network == nil {
++		return nil
++	}
++	network := *c.settings.Network
++	return &network
++}
++
+ // Returns the environment variables associated with this instance.
+ func (c *Configuration) EnvironmentVariables() []string {
+ 	c.mu.RLock()
+diff --git a/upstream/environment/docker/container.go b/patched/environment/docker/container.go
+index 14fd69f..baee938 100644
+--- a/upstream/environment/docker/container.go
++++ b/patched/environment/docker/container.go
+@@ -260,7 +260,19 @@ func (e *Environment) Create() error {
+ 	}
+ 
+ 	networkMode := container.NetworkMode(cfg.Docker.Network.Mode)
++	if managed := e.Configuration.Network(); managed != nil {
++		networkName, err := e.validateManagedNetworkProfile(ctx, *managed)
++		if err != nil {
++			return err
++		}
++		networkMode = container.NetworkMode(networkName)
++	}
+ 	if a.ForceOutgoingIP {
++		if e.Configuration.Network() != nil {
++			return errors.New(
++				"environment/docker: forced outgoing IP is incompatible with a managed network profile",
++			)
++		}
+ 		e.log().Debug("environment/docker: forcing outgoing IP address")
+ 		networkName := "ip-" + strings.ReplaceAll(strings.ReplaceAll(a.DefaultMapping.Ip, ".", "-"), ":", "-")
+ 		networkMode = container.NetworkMode(networkName)
+diff --git a/upstream/environment/docker/managed_network.go b/patched/environment/docker/managed_network.go
+new file mode 100644
+index 0000000..1894a9f
+--- /dev/null
++++ b/patched/environment/docker/managed_network.go
+@@ -0,0 +1,45 @@
++package docker
++
++import (
++	"context"
++	"fmt"
++
++	"github.com/docker/docker/api/types/network"
++
++	"github.com/pterodactyl/wings/environment"
++	"github.com/pterodactyl/wings/system"
++)
++
++// validateManagedNetworkProfile resolves a compiled DMS profile and proves the
++// live Docker network still matches it. A server can never supply a raw network
++// name or weaken the internal-network contract.
++func (e *Environment) validateManagedNetworkProfile(
++	ctx context.Context,
++	assignment environment.ManagedNetworkConfiguration,
++) (string, error) {
++	profile, ok := system.ManagedNetworkProfileByName(assignment.Profile)
++	if !ok {
++		return "", fmt.Errorf(
++			"environment/docker: unsupported managed network profile %q",
++			assignment.Profile,
++		)
++	}
++
++	resource, err := e.client.NetworkInspect(ctx, profile.NetworkName, network.InspectOptions{})
++	if err != nil {
++		return "", fmt.Errorf(
++			"environment/docker: managed network profile %q is unavailable: %w",
++			assignment.Profile,
++			err,
++		)
++	}
++	if err := system.ValidateManagedNetwork(profile, resource); err != nil {
++		return "", fmt.Errorf(
++			"environment/docker: managed network profile %q is not ready: %w",
++			assignment.Profile,
++			err,
++		)
++	}
++
++	return profile.NetworkName, nil
++}
+diff --git a/upstream/server/configuration.go b/patched/server/configuration.go
+index 81e234a..846b12a 100644
+--- a/upstream/server/configuration.go
++++ b/patched/server/configuration.go
+@@ -69,6 +69,10 @@ type configurationData struct {
+ 		// GPU is an optional exact-device assignment. Multiple servers may share
+ 		// the same UUID; targets are advisory and never enforced by Wings.
+ 		GPU *environment.GPUConfiguration `json:"gpu,omitempty"`
++
++		// Network selects a reviewed DMS managed network profile. It cannot carry
++		// an arbitrary Docker network name.
++		Network *environment.ManagedNetworkConfiguration `json:"network,omitempty"`
+ 	} `json:"container,omitempty"`
+ }
+ 
+diff --git a/upstream/server/manager.go b/patched/server/manager.go
+index f433624..be0a250 100644
+--- a/upstream/server/manager.go
++++ b/patched/server/manager.go
+@@ -226,6 +226,7 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
+ 		Limits:      s.cfg.Build,
+ 		Labels:      s.cfg.Labels,
+ 		GPU:         s.cfg.Container.GPU,
++		Network:     s.cfg.Container.Network,
+ 	}
+ 
+ 	envCfg := environment.NewConfiguration(settings, s.GetEnvironmentVariables())
+diff --git a/upstream/server/update.go b/patched/server/update.go
+index 150712f..9444eaa 100644
+--- a/upstream/server/update.go
++++ b/patched/server/update.go
+@@ -30,6 +30,7 @@ func (s *Server) SyncWithEnvironment() {
+ 		Limits:      cfg.Build,
+ 		Labels:      cfg.Labels,
+ 		GPU:         cfg.Container.GPU,
++		Network:     cfg.Container.Network,
+ 	})
+ 
+ 	// For Docker specific environments we also want to update the configured image
+diff --git a/upstream/system/managed_network.go b/patched/system/managed_network.go
+new file mode 100644
+index 0000000..a327432
+--- /dev/null
++++ b/patched/system/managed_network.go
+@@ -0,0 +1,160 @@
++package system
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"sort"
++
++	"github.com/docker/docker/api/types/network"
++	"github.com/docker/docker/client"
++)
++
++const (
++	SentinelPrivateProfile = "sentinel-private-v1"
++	sentinelPrivateNetwork = "dms-sentinel-private"
++)
++
++var managedNetworkProfiles = map[string]ManagedNetworkProfile{
++	SentinelPrivateProfile: {
++		Name:        SentinelPrivateProfile,
++		NetworkName: sentinelPrivateNetwork,
++		Driver:      "bridge",
++		Internal:    true,
++		Subnet:      "172.31.250.0/24",
++		IPRange:     "172.31.250.128/25",
++		Labels: map[string]string{
++			"com.darkmatterservers.owner":           "dms",
++			"com.darkmatterservers.network-profile": SentinelPrivateProfile,
++		},
++	},
++}
++
++type ManagedNetworkProfile struct {
++	Name        string
++	NetworkName string
++	Driver      string
++	Internal    bool
++	Subnet      string
++	IPRange     string
++	Labels      map[string]string
++}
++
++type ManagedNetworkProfileInformation struct {
++	Profile     string `json:"profile"`
++	NetworkName string `json:"network_name"`
++	Status      string `json:"status"`
++	Internal    bool   `json:"internal"`
++	Subnet      string `json:"subnet"`
++	IPRange     string `json:"ip_range"`
++	ErrorCode   string `json:"error_code,omitempty"`
++}
++
++type ManagedNetworkInformation struct {
++	Status   string                             `json:"status"`
++	Profiles []ManagedNetworkProfileInformation `json:"profiles"`
++}
++
++func ManagedNetworkProfileByName(name string) (ManagedNetworkProfile, bool) {
++	profile, ok := managedNetworkProfiles[name]
++	return profile, ok
++}
++
++func ValidateManagedNetwork(
++	profile ManagedNetworkProfile,
++	resource network.Inspect,
++) error {
++	if resource.Name != profile.NetworkName {
++		return errors.New("network name mismatch")
++	}
++	if resource.Driver != profile.Driver {
++		return errors.New("network driver mismatch")
++	}
++	if resource.Internal != profile.Internal {
++		return errors.New("network internal flag mismatch")
++	}
++	for key, expected := range profile.Labels {
++		if resource.Labels[key] != expected {
++			return fmt.Errorf("required label %q is missing or incorrect", key)
++		}
++	}
++	for _, item := range resource.IPAM.Config {
++		if item.Subnet == profile.Subnet && item.IPRange == profile.IPRange {
++			return nil
++		}
++	}
++	return errors.New("network IPAM subnet or dynamic range mismatch")
++}
++
++func GetManagedNetworkInformation(ctx context.Context) ManagedNetworkInformation {
++	names := make([]string, 0, len(managedNetworkProfiles))
++	for name := range managedNetworkProfiles {
++		names = append(names, name)
++	}
++	sort.Strings(names)
++
++	result := ManagedNetworkInformation{
++		Status:   "ready",
++		Profiles: make([]ManagedNetworkProfileInformation, 0, len(names)),
++	}
++	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
++	if err != nil {
++		result.Status = "unavailable"
++		for _, name := range names {
++			profile := managedNetworkProfiles[name]
++			result.Profiles = append(result.Profiles, managedNetworkProfileResult(
++				profile,
++				"unavailable",
++				"docker_client_unavailable",
++			))
++		}
++		return result
++	}
++	defer cli.Close()
++
++	for _, name := range names {
++		profile := managedNetworkProfiles[name]
++		resource, inspectErr := cli.NetworkInspect(ctx, profile.NetworkName, network.InspectOptions{})
++		if inspectErr != nil {
++			result.Status = "degraded"
++			code := "network_inspect_failed"
++			if client.IsErrNotFound(inspectErr) {
++				code = "network_missing"
++			}
++			result.Profiles = append(
++				result.Profiles,
++				managedNetworkProfileResult(profile, "unavailable", code),
++			)
++			continue
++		}
++		if validateErr := ValidateManagedNetwork(profile, resource); validateErr != nil {
++			result.Status = "degraded"
++			result.Profiles = append(
++				result.Profiles,
++				managedNetworkProfileResult(profile, "invalid", "network_contract_mismatch"),
++			)
++			continue
++		}
++		result.Profiles = append(
++			result.Profiles,
++			managedNetworkProfileResult(profile, "ready", ""),
++		)
++	}
++	return result
++}
++
++func managedNetworkProfileResult(
++	profile ManagedNetworkProfile,
++	status string,
++	errorCode string,
++) ManagedNetworkProfileInformation {
++	return ManagedNetworkProfileInformation{
++		Profile:     profile.Name,
++		NetworkName: profile.NetworkName,
++		Status:      status,
++		Internal:    profile.Internal,
++		Subnet:      profile.Subnet,
++		IPRange:     profile.IPRange,
++		ErrorCode:   errorCode,
++	}
++}
+diff --git a/upstream/system/managed_network_test.go b/patched/system/managed_network_test.go
+new file mode 100644
+index 0000000..0ca4c30
+--- /dev/null
++++ b/patched/system/managed_network_test.go
+@@ -0,0 +1,38 @@
++package system
++
++import (
++	"testing"
++
++	"github.com/docker/docker/api/types/network"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestSentinelManagedNetworkContract(t *testing.T) {
++	profile, ok := ManagedNetworkProfileByName(SentinelPrivateProfile)
++	require.True(t, ok)
++	resource := network.Inspect{
++		Name:     "dms-sentinel-private",
++		Driver:   "bridge",
++		Internal: true,
++		Labels: map[string]string{
++			"com.darkmatterservers.owner":           "dms",
++			"com.darkmatterservers.network-profile": "sentinel-private-v1",
++		},
++		IPAM: network.IPAM{
++			Config: []network.IPAMConfig{{
++				Subnet:  "172.31.250.0/24",
++				IPRange: "172.31.250.128/25",
++			}},
++		},
++	}
++	require.NoError(t, ValidateManagedNetwork(profile, resource))
++
++	resource.Internal = false
++	assert.ErrorContains(t, ValidateManagedNetwork(profile, resource), "internal")
++}
++
++func TestUnknownManagedNetworkProfileIsRejected(t *testing.T) {
++	_, ok := ManagedNetworkProfileByName("arbitrary-network")
++	assert.False(t, ok)
++}
+diff --git a/upstream/system/system.go b/patched/system/system.go
+index 52e4e41..7296255 100644
+--- a/upstream/system/system.go
++++ b/patched/system/system.go
+@@ -16,11 +16,12 @@ import (
+ )
+ 
+ type Information struct {
+-	Version              string            `json:"version"`
+-	Docker               DockerInformation `json:"docker"`
+-	System               System            `json:"system"`
+-	MemoryAvailableBytes uint64            `json:"memory_available_bytes"`
+-	GPU                  GPUInformation    `json:"gpu"`
++	Version              string                    `json:"version"`
++	Docker               DockerInformation         `json:"docker"`
++	System               System                    `json:"system"`
++	MemoryAvailableBytes uint64                    `json:"memory_available_bytes"`
++	GPU                  GPUInformation            `json:"gpu"`
++	ManagedNetworks      ManagedNetworkInformation `json:"managed_networks"`
+ }
+ 
+ type DockerInformation struct {
+@@ -105,6 +106,7 @@ func GetSystemInformation() (*Information, error) {
+ 		Version:              Version,
+ 		MemoryAvailableBytes: readMemoryAvailableBytes("/proc/meminfo"),
+ 		GPU:                  gpu,
++		ManagedNetworks:      GetManagedNetworkInformation(context.Background()),
+ 		Docker: DockerInformation{
+ 			Version: version.Version,
+ 			Cgroups: DockerCgroups{

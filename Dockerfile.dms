@@ -1,0 +1,48 @@
+ARG GO_IMAGE=golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+ARG RUNTIME_IMAGE=gcr.io/distroless/base-debian12@sha256:6f23ea6c3ce8b2a62c92e3b59c076118a366fb470af3fbf7d149bb51b98234ed
+
+FROM ${GO_IMAGE} AS builder
+ARG GO_IMAGE
+ARG RUNTIME_IMAGE
+ARG WINGS_VERSION=1.13.6-dms.1
+ARG DMS_REVISION
+RUN test "${GO_IMAGE}" = "golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280" \
+    && test "${RUNTIME_IMAGE}" = "gcr.io/distroless/base-debian12@sha256:6f23ea6c3ce8b2a62c92e3b59c076118a366fb470af3fbf7d149bb51b98234ed" \
+    && test "${WINGS_VERSION}" = "1.13.6-dms.1" \
+    && printf '%s' "${DMS_REVISION}" | grep -Eq '^[a-f0-9]{40}$'
+RUN apk add --no-cache git mailcap
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN printf '%s  %s\n' \
+    '1f6c958ec080e83d58a548aab71c473fe54650b4035af30b88ff8c2271515340' go.mod \
+    '8ab608fcfb5fb847b7500f48cddbf669a29834a8c0f6303f2bae17beb27a00c6' go.sum \
+    | sha256sum -c - \
+    && GOTOOLCHAIN=local go mod download
+COPY . ./
+RUN sha256sum -c dms/build-inputs.sha256
+RUN CGO_ENABLED=0 GOOS=linux GOTOOLCHAIN=local go build \
+    -trimpath \
+    -ldflags="-s -w -X github.com/pterodactyl/wings/system.Version=${WINGS_VERSION}" \
+    -o /out/wings wings.go
+RUN printf 'ID="distroless"\n' > /out/os-release
+
+FROM ${RUNTIME_IMAGE}
+ARG WINGS_VERSION=1.13.6-dms.1
+ARG DMS_REVISION
+LABEL org.opencontainers.image.title="DMS Wings" \
+      org.opencontainers.image.description="DarkMatterServers Wings fork with exact-UUID shared NVIDIA GPU support" \
+      org.opencontainers.image.version="${WINGS_VERSION}" \
+      org.opencontainers.image.source="https://github.com/Antimatter-Zone/DMS-Wings" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.revision="${DMS_REVISION}" \
+      com.darkmatterservers.wings.upstream-revision="4ff4cae99a0c84c3823013ec91d381701d232a2d"
+COPY --from=builder /out/os-release /etc/os-release
+COPY --from=builder /etc/mime.types /etc/mime.types
+COPY --from=builder /out/wings /usr/bin/wings
+COPY LICENSE /licenses/wings/LICENSE
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=utility
+ENTRYPOINT ["/usr/bin/wings"]
+CMD ["--config", "/etc/pterodactyl/config.yml"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["/usr/bin/wings", "version"]
+EXPOSE 8080 2022

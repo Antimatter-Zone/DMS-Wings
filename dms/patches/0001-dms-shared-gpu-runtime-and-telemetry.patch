@@ -1,0 +1,1022 @@
+diff --git a/upstream/README.md b/patched/README.md
+index 5dd0585..f7b7136 100644
+--- a/upstream/README.md
++++ b/patched/README.md
+@@ -1,3 +1,19 @@
++# DMS Wings
++
++This is the maintained DarkMatterServers fork of Pterodactyl Wings. It is pinned to upstream `v1.13.5` and adds fail-closed exact-UUID shared NVIDIA GPU assignment, cached telemetry, and verified-only container attribution. Unassigned servers keep the upstream runtime path.
++
++## DMS navigation
++
++- [Fork provenance and refresh procedure](./UPSTREAM.md)
++- [DMS changelog](./DMS_CHANGELOG.md)
++- [DMS Docker image](../../../dockerfiles/services/wings/README.md)
++- [Panel integration](../panel/README.md)
++- [Deployment CLI](../../../deployment/cli/README.md)
++
++GPU targets and headroom are advisory. Wings does not enforce VRAM quotas, schedule admission, preempt workloads, or terminate containers on pressure. A missing runtime, missing device, stale UUID, or stale telemetry fails only the assigned server's start.
++
++---
++
+ <p align="center">
+   <a href="https://pterodactyl.io">
+     <picture>
+@@ -39,7 +55,7 @@ I would like to extend my sincere thanks to the following sponsors for helping f
+ | [**Infraly, LLC**](https://infraly.co/)                                           | Infraly is an infrastructure company powering the next generation of online services. Through their brands, Infraly delivers cutting-edge solutions across multiple markets. Their vertically integrated approach provides unmatched performance, scalability, and reliability, giving our customers full control.                                                                                     |
+ | [**MineStrator**](https://minestrator.com/)                                       | MineStrator is a game server hosting provider. Looking for the most high-end French hosting company for your Minecraft server? More than 24,000 members on our Discord trust us. Give us a try!                                                |
+ | [**Physgun**](https://physgun.com/)                                               | Physgun is a game server hosting provider. Most providers rent rack space and rebrand a panel. At Physgun, they engineer the performance, write the features, and staff the support. Physgun truly is game hosting perfected!                   |
+-| [**WISP**](https://wisp.gg/)                                                      | WISP is an industry-leading SaaS platform for game server management, designed for hosting companies, gaming organizations, and enthusiasts. WISP combines modern, intuitive interfaces with powerful tools, making server deployment and administration seamless, scalable, and efficient.     
++| [**WISP**](https://wisp.gg/)                                                      | WISP is an industry-leading SaaS platform for game server management, designed for hosting companies, gaming organizations, and enthusiasts. WISP combines modern, intuitive interfaces with powerful tools, making server deployment and administration seamless, scalable, and efficient.
+ 
+ ## Documentation
+ 
+diff --git a/upstream/environment/config.go b/patched/environment/config.go
+index 0b0fc3e..8ed5625 100644
+--- a/upstream/environment/config.go
++++ b/patched/environment/config.go
+@@ -9,6 +9,17 @@ type Settings struct {
+ 	Allocations Allocations
+ 	Limits      Limits
+ 	Labels      map[string]string
++	GPU         *GPUConfiguration
++}
++
++// GPUConfiguration describes the single physical GPU exposed to a server.
++// Sharing is deliberately advisory: Wings does not schedule, preempt, or
++// terminate containers based on memory targets.
++type GPUConfiguration struct {
++	DeviceUUID      string  `json:"device_uuid"`
++	SharingMode     string  `json:"sharing_mode"`
++	MemoryTargetMiB *uint64 `json:"memory_target_mib,omitempty"`
++	MinHeadroomMiB  *uint64 `json:"min_headroom_mib,omitempty"`
+ }
+ 
+ // Defines the actual configuration struct for the environment with all of the settings
+@@ -77,6 +88,18 @@ func (c *Configuration) Labels() map[string]string {
+ 	return c.settings.Labels
+ }
+ 
++// GPU returns a defensive copy of the configured GPU assignment, if any.
++func (c *Configuration) GPU() *GPUConfiguration {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++
++	if c.settings.GPU == nil {
++		return nil
++	}
++	gpu := *c.settings.GPU
++	return &gpu
++}
++
+ // Returns the environment variables associated with this instance.
+ func (c *Configuration) EnvironmentVariables() []string {
+ 	c.mu.RLock()
+diff --git a/upstream/environment/docker/container.go b/patched/environment/docker/container.go
+index 573d0ec..14fd69f 100644
+--- a/upstream/environment/docker/container.go
++++ b/patched/environment/docker/container.go
+@@ -248,7 +248,7 @@ func (e *Environment) Create() error {
+ 		Tty:          true,
+ 		ExposedPorts: a.Exposed(),
+ 		Image:        strings.TrimPrefix(e.meta.Image, "~"),
+-		Env:          e.Configuration.EnvironmentVariables(),
++		Env:          append([]string(nil), e.Configuration.EnvironmentVariables()...),
+ 		Labels:       labels,
+ 	}
+ 
+@@ -324,6 +324,13 @@ func (e *Environment) Create() error {
+ 		UsernsMode:  container.UsernsMode(cfg.Docker.UsernsMode),
+ 	}
+ 
++	if gpu := e.Configuration.GPU(); gpu != nil {
++		if err := e.validateGPUAssignment(ctx, *gpu); err != nil {
++			return err
++		}
++		applyGPUConfiguration(conf, hostConf, *gpu)
++	}
++
+ 	if _, err := e.client.ContainerCreate(ctx, conf, hostConf, nil, nil, e.Id); err != nil {
+ 		return errors.Wrap(err, "environment/docker: failed to create container")
+ 	}
+diff --git a/upstream/environment/docker/gpu.go b/patched/environment/docker/gpu.go
+new file mode 100644
+index 0000000..5124640
+--- /dev/null
++++ b/patched/environment/docker/gpu.go
+@@ -0,0 +1,171 @@
++package docker
++
++import (
++	"context"
++	"fmt"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/docker/docker/api/types/container"
++
++	"github.com/pterodactyl/wings/environment"
++	"github.com/pterodactyl/wings/system"
++)
++
++const gpuAttributionUnavailable = "unavailable"
++const gpuAttributionVerified = "verified"
++
++func (e *Environment) validateGPUAssignment(ctx context.Context, gpu environment.GPUConfiguration) error {
++	if gpu.SharingMode != "shared" {
++		return fmt.Errorf("environment/docker: unsupported GPU sharing mode %q", gpu.SharingMode)
++	}
++	if !strings.HasPrefix(gpu.DeviceUUID, "GPU-") || strings.TrimSpace(gpu.DeviceUUID) != gpu.DeviceUUID {
++		return fmt.Errorf("environment/docker: invalid GPU UUID")
++	}
++
++	info, err := e.client.Info(ctx)
++	if err != nil {
++		return fmt.Errorf("environment/docker: could not inspect Docker runtimes: %w", err)
++	}
++	if _, ok := info.Runtimes["nvidia"]; !ok {
++		return fmt.Errorf("environment/docker: NVIDIA runtime is unavailable")
++	}
++
++	snapshot := system.GetGPUInformation(ctx)
++	if snapshot.Status != system.GPUStatusReady || time.Since(snapshot.SampledAt) > 5*time.Second {
++		return fmt.Errorf("environment/docker: NVIDIA telemetry is not current (status %s)", snapshot.Status)
++	}
++	for _, device := range snapshot.Devices {
++		if device.UUID == gpu.DeviceUUID {
++			return nil
++		}
++	}
++	return fmt.Errorf("environment/docker: configured GPU UUID is unavailable")
++}
++
++func applyGPUConfiguration(conf *container.Config, hostConf *container.HostConfig, gpu environment.GPUConfiguration) {
++	conf.Env = append(conf.Env,
++		"NVIDIA_VISIBLE_DEVICES="+gpu.DeviceUUID,
++		"NVIDIA_DRIVER_CAPABILITIES=compute,utility",
++	)
++	hostConf.Runtime = "nvidia"
++	hostConf.Resources.DeviceRequests = []container.DeviceRequest{
++		{
++			Driver:       "nvidia",
++			DeviceIDs:    []string{gpu.DeviceUUID},
++			Capabilities: [][]string{{"gpu"}},
++		},
++	}
++}
++
++func (e *Environment) collectGPUStats(ctx context.Context, deviceUUID string) *environment.GPUStats {
++	snapshot := system.GetGPUInformation(ctx)
++	stats := &environment.GPUStats{
++		SharedDevice:          true,
++		Attribution:           gpuAttributionUnavailable,
++		SampleAgeMilliseconds: max(time.Since(snapshot.SampledAt).Milliseconds(), 0),
++	}
++
++	if snapshot.Status != system.GPUStatusReady || time.Since(snapshot.SampledAt) > 5*time.Second {
++		return stats
++	}
++
++	deviceFound := false
++	for _, device := range snapshot.Devices {
++		if device.UUID != deviceUUID {
++			continue
++		}
++		deviceFound = true
++		stats.DeviceMemoryTotalBytes = device.MemoryTotalBytes
++		stats.DeviceMemoryUsedBytes = device.MemoryUsedBytes
++		stats.DeviceUtilizationPercent = device.UtilizationPercent
++		stats.DeviceTemperatureC = device.TemperatureC
++		break
++	}
++	if !deviceFound {
++		return stats
++	}
++
++	pids, verified := e.containerHostPIDs(ctx)
++	verified = verified && snapshot.ProcessAttributionReady
++	memory, sm := attributeGPUProcesses(snapshot.Processes, deviceUUID, pids, verified)
++	if !verified {
++		return stats
++	}
++	stats.Attribution = gpuAttributionVerified
++	stats.ServerMemoryUsedBytes = memory
++	stats.ServerSMUtilizationPercent = sm
++	return stats
++}
++
++func (e *Environment) containerHostPIDs(ctx context.Context) (map[int]struct{}, bool) {
++	top, err := e.client.ContainerTop(ctx, e.Id, nil)
++	if err != nil {
++		return nil, false
++	}
++
++	pidIndex := -1
++	for i, title := range top.Titles {
++		if strings.EqualFold(strings.TrimSpace(title), "PID") {
++			pidIndex = i
++			break
++		}
++	}
++	if pidIndex < 0 {
++		return nil, false
++	}
++
++	pids := make(map[int]struct{}, len(top.Processes))
++	for _, process := range top.Processes {
++		if pidIndex >= len(process) {
++			return nil, false
++		}
++		pid, err := strconv.Atoi(strings.TrimSpace(process[pidIndex]))
++		if err != nil || pid <= 0 {
++			return nil, false
++		}
++		pids[pid] = struct{}{}
++	}
++	return pids, true
++}
++
++func attributeGPUProcesses(
++	processes []system.GPUProcess,
++	deviceUUID string,
++	pids map[int]struct{},
++	verified bool,
++) (*uint64, *float64) {
++	if !verified {
++		return nil, nil
++	}
++
++	var memory uint64
++	var sm float64
++	smAvailable := true
++	matched := 0
++	for _, process := range processes {
++		if process.DeviceUUID != deviceUUID {
++			continue
++		}
++		if _, ok := pids[process.PID]; !ok {
++			continue
++		}
++		matched++
++		memory += process.MemoryUsedBytes
++		if process.SMUtilizationPercent == nil {
++			smAvailable = false
++		} else {
++			sm += *process.SMUtilizationPercent
++		}
++	}
++
++	if matched == 0 {
++		zeroSM := float64(0)
++		return &memory, &zeroSM
++	}
++	if !smAvailable {
++		return &memory, nil
++	}
++	return &memory, &sm
++}
+diff --git a/upstream/environment/docker/gpu_test.go b/patched/environment/docker/gpu_test.go
+new file mode 100644
+index 0000000..82c1518
+--- /dev/null
++++ b/patched/environment/docker/gpu_test.go
+@@ -0,0 +1,56 @@
++package docker
++
++import (
++	"testing"
++
++	"github.com/docker/docker/api/types/container"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/pterodactyl/wings/environment"
++	"github.com/pterodactyl/wings/system"
++)
++
++func TestApplyGPUConfigurationUsesExactSharedDevice(t *testing.T) {
++	gpu := environment.GPUConfiguration{DeviceUUID: "GPU-exact", SharingMode: "shared"}
++
++	for range 2 {
++		conf := &container.Config{Env: []string{"EXISTING=value"}}
++		host := &container.HostConfig{}
++		applyGPUConfiguration(conf, host, gpu)
++
++		assert.Equal(t, "nvidia", host.Runtime)
++		require.Len(t, host.Resources.DeviceRequests, 1)
++		assert.Equal(t, []string{"GPU-exact"}, host.Resources.DeviceRequests[0].DeviceIDs)
++		assert.NotContains(t, conf.Env, "NVIDIA_VISIBLE_DEVICES=all")
++		assert.Contains(t, conf.Env, "NVIDIA_VISIBLE_DEVICES=GPU-exact")
++		assert.Contains(t, conf.Env, "NVIDIA_DRIVER_CAPABILITIES=compute,utility")
++	}
++}
++
++func TestUnassignedContainerKeepsDefaultRuntime(t *testing.T) {
++	conf := &container.Config{Env: []string{"EXISTING=value"}}
++	host := &container.HostConfig{}
++	assert.Empty(t, host.Runtime)
++	assert.Empty(t, host.Resources.DeviceRequests)
++	assert.Equal(t, []string{"EXISTING=value"}, conf.Env)
++}
++
++func TestAttributeGPUProcessesRequiresVerifiedDockerPIDs(t *testing.T) {
++	sm := 35.0
++	processes := []system.GPUProcess{
++		{DeviceUUID: "GPU-exact", PID: 100, MemoryUsedBytes: 1024, SMUtilizationPercent: &sm},
++		{DeviceUUID: "GPU-exact", PID: 200, MemoryUsedBytes: 2048, SMUtilizationPercent: &sm},
++		{DeviceUUID: "GPU-other", PID: 100, MemoryUsedBytes: 4096, SMUtilizationPercent: &sm},
++	}
++
++	memory, utilization := attributeGPUProcesses(processes, "GPU-exact", map[int]struct{}{100: {}}, true)
++	require.NotNil(t, memory)
++	require.NotNil(t, utilization)
++	assert.Equal(t, uint64(1024), *memory)
++	assert.Equal(t, 35.0, *utilization)
++
++	memory, utilization = attributeGPUProcesses(processes, "GPU-exact", nil, false)
++	assert.Nil(t, memory)
++	assert.Nil(t, utilization)
++}
+diff --git a/upstream/environment/docker/stats.go b/patched/environment/docker/stats.go
+index 7a98439..75915d6 100644
+--- a/upstream/environment/docker/stats.go
++++ b/patched/environment/docker/stats.go
+@@ -90,6 +90,10 @@ func (e *Environment) pollResources(ctx context.Context) error {
+ 				st.Network.TxBytes += nw.TxBytes
+ 			}
+ 
++			if gpu := e.Configuration.GPU(); gpu != nil {
++				st.GPU = e.collectGPUStats(ctx, gpu.DeviceUUID)
++			}
++
+ 			e.Events().Publish(environment.ResourceEvent, st)
+ 		}
+ 	}
+diff --git a/upstream/environment/stats.go b/patched/environment/stats.go
+index 5d5c872..2466edf 100644
+--- a/upstream/environment/stats.go
++++ b/patched/environment/stats.go
+@@ -22,6 +22,23 @@ type Stats struct {
+ 
+ 	// The current uptime of the container, in milliseconds.
+ 	Uptime int64 `json:"uptime"`
++
++	// GPU contains shared physical-device telemetry. Device-wide values are
++	// always labelled as shared; server values are nullable unless Docker PID
++	// attribution was verified for this sample.
++	GPU *GPUStats `json:"gpu,omitempty"`
++}
++
++type GPUStats struct {
++	SharedDevice               bool     `json:"shared_device"`
++	DeviceMemoryTotalBytes     uint64   `json:"device_memory_total_bytes"`
++	DeviceMemoryUsedBytes      uint64   `json:"device_memory_used_bytes"`
++	DeviceUtilizationPercent   float64  `json:"device_utilization_percent"`
++	DeviceTemperatureC         float64  `json:"device_temperature_c"`
++	ServerMemoryUsedBytes      *uint64  `json:"server_memory_used_bytes"`
++	ServerSMUtilizationPercent *float64 `json:"server_sm_utilization_percent"`
++	Attribution                string   `json:"attribution"`
++	SampleAgeMilliseconds      int64    `json:"sample_age_ms"`
+ }
+ 
+ type NetworkStats struct {
+diff --git a/upstream/go.mod b/patched/go.mod
+index c98711f..c2f31ec 100644
+--- a/upstream/go.mod
++++ b/patched/go.mod
+@@ -2,7 +2,7 @@ module github.com/pterodactyl/wings
+ 
+ go 1.26.0
+ 
+-toolchain go1.26.9
++toolchain go1.27.4
+ 
+ require (
+ 	emperror.dev/errors v0.8.1
+diff --git a/upstream/server/configuration.go b/patched/server/configuration.go
+index 3750eef..81e234a 100644
+--- a/upstream/server/configuration.go
++++ b/patched/server/configuration.go
+@@ -65,6 +65,10 @@ type configurationData struct {
+ 	Container struct {
+ 		// Defines the Docker image that will be used for this server
+ 		Image string `json:"image,omitempty"`
++
++		// GPU is an optional exact-device assignment. Multiple servers may share
++		// the same UUID; targets are advisory and never enforced by Wings.
++		GPU *environment.GPUConfiguration `json:"gpu,omitempty"`
+ 	} `json:"container,omitempty"`
+ }
+ 
+diff --git a/upstream/server/manager.go b/patched/server/manager.go
+index 17d6716..f433624 100644
+--- a/upstream/server/manager.go
++++ b/patched/server/manager.go
+@@ -225,6 +225,7 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
+ 		Allocations: s.cfg.Allocations,
+ 		Limits:      s.cfg.Build,
+ 		Labels:      s.cfg.Labels,
++		GPU:         s.cfg.Container.GPU,
+ 	}
+ 
+ 	envCfg := environment.NewConfiguration(settings, s.GetEnvironmentVariables())
+diff --git a/upstream/server/resources.go b/patched/server/resources.go
+index 31069c9..8fed4e4 100644
+--- a/upstream/server/resources.go
++++ b/patched/server/resources.go
+@@ -59,4 +59,5 @@ func (ru *ResourceUsage) Reset() {
+ 	ru.Uptime = 0
+ 	ru.Network.TxBytes = 0
+ 	ru.Network.RxBytes = 0
++	ru.GPU = nil
+ }
+diff --git a/upstream/server/update.go b/patched/server/update.go
+index 3c1f365..150712f 100644
+--- a/upstream/server/update.go
++++ b/patched/server/update.go
+@@ -29,6 +29,7 @@ func (s *Server) SyncWithEnvironment() {
+ 		Allocations: cfg.Allocations,
+ 		Limits:      cfg.Build,
+ 		Labels:      cfg.Labels,
++		GPU:         cfg.Container.GPU,
+ 	})
+ 
+ 	// For Docker specific environments we also want to update the configured image
+diff --git a/upstream/system/gpu.go b/patched/system/gpu.go
+new file mode 100644
+index 0000000..42407bd
+--- /dev/null
++++ b/patched/system/gpu.go
+@@ -0,0 +1,365 @@
++package system
++
++import (
++	"bytes"
++	"context"
++	"encoding/csv"
++	"errors"
++	"fmt"
++	"io"
++	"os/exec"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	GPUStatusReady              = "ready"
++	GPUStatusUnavailable        = "unavailable"
++	GPUStatusRuntimeUnavailable = "runtime_unavailable"
++	GPUStatusStale              = "stale"
++	GPUStatusError              = "error"
++
++	gpuCommandTimeout = 2 * time.Second
++	gpuCacheDuration  = time.Second
++	gpuStaleAfter     = 5 * time.Second
++	gpuOutputLimit    = 256 * 1024
++)
++
++type GPUDevice struct {
++	UUID               string  `json:"uuid"`
++	Index              int     `json:"index"`
++	Name               string  `json:"name"`
++	MemoryTotalBytes   uint64  `json:"memory_total_bytes"`
++	MemoryUsedBytes    uint64  `json:"memory_used_bytes"`
++	UtilizationPercent float64 `json:"utilization_percent"`
++	TemperatureC       float64 `json:"temperature_c"`
++}
++
++type GPUProcess struct {
++	DeviceUUID           string   `json:"-"`
++	PID                  int      `json:"-"`
++	MemoryUsedBytes      uint64   `json:"-"`
++	SMUtilizationPercent *float64 `json:"-"`
++}
++
++type GPUInformation struct {
++	Status                  string       `json:"status"`
++	RuntimeReady            bool         `json:"runtime_ready"`
++	DriverVersion           string       `json:"driver_version,omitempty"`
++	SampledAt               time.Time    `json:"sampled_at"`
++	Devices                 []GPUDevice  `json:"devices"`
++	Processes               []GPUProcess `json:"-"`
++	ProcessAttributionReady bool         `json:"-"`
++}
++
++type gpuCommandRunner func(context.Context, ...string) ([]byte, error)
++
++type GPUCollector struct {
++	mu            sync.Mutex
++	run           gpuCommandRunner
++	now           func() time.Time
++	cacheDuration time.Duration
++	staleAfter    time.Duration
++	cached        GPUInformation
++	lastAttempt   time.Time
++	lastResult    GPUInformation
++}
++
++var defaultGPUCollector = NewGPUCollector(runNvidiaSMI)
++
++func NewGPUCollector(run gpuCommandRunner) *GPUCollector {
++	return &GPUCollector{
++		run:           run,
++		now:           time.Now,
++		cacheDuration: gpuCacheDuration,
++		staleAfter:    gpuStaleAfter,
++	}
++}
++
++// GetGPUInformation returns a node-wide cached NVIDIA sample. Failed refreshes
++// never masquerade as current data: a recent prior sample is explicitly marked
++// stale and older samples are discarded.
++func GetGPUInformation(ctx context.Context) GPUInformation {
++	return defaultGPUCollector.Snapshot(ctx)
++}
++
++func (c *GPUCollector) Snapshot(ctx context.Context) GPUInformation {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	now := c.now().UTC()
++	if !c.lastAttempt.IsZero() && now.Sub(c.lastAttempt) <= c.cacheDuration {
++		return cloneGPUInformation(c.lastResult)
++	}
++
++	fresh, err := c.collect(ctx, now)
++	if err == nil {
++		c.cached = fresh
++		c.lastAttempt = now
++		c.lastResult = fresh
++		return cloneGPUInformation(fresh)
++	}
++
++	if !c.cached.SampledAt.IsZero() && now.Sub(c.cached.SampledAt) <= c.staleAfter {
++		stale := cloneGPUInformation(c.cached)
++		stale.Status = GPUStatusStale
++		c.lastAttempt = now
++		c.lastResult = stale
++		return stale
++	}
++
++	status := GPUStatusError
++	if errors.Is(err, exec.ErrNotFound) {
++		status = GPUStatusUnavailable
++	}
++	result := GPUInformation{Status: status, SampledAt: now, Devices: []GPUDevice{}}
++	c.lastAttempt = now
++	c.lastResult = result
++	return result
++}
++
++func (c *GPUCollector) collect(ctx context.Context, sampledAt time.Time) (GPUInformation, error) {
++	deviceOutput, err := c.run(ctx,
++		"--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu,temperature.gpu,driver_version",
++		"--format=csv,noheader,nounits",
++	)
++	if err != nil {
++		return GPUInformation{}, err
++	}
++
++	devices, driver, err := parseGPUDevices(deviceOutput)
++	if err != nil {
++		return GPUInformation{}, err
++	}
++	if len(devices) == 0 {
++		return GPUInformation{}, exec.ErrNotFound
++	}
++
++	processes := make([]GPUProcess, 0)
++	processAttributionReady := false
++	if processOutput, processErr := c.run(ctx,
++		"--query-compute-apps=gpu_uuid,pid,used_gpu_memory",
++		"--format=csv,noheader,nounits",
++	); processErr == nil {
++		parsed, parseErr := parseGPUProcesses(processOutput)
++		if parseErr == nil {
++			processes = parsed
++			processAttributionReady = true
++		}
++	}
++
++	if processAttributionReady {
++		if pmonOutput, pmonErr := c.run(ctx, "pmon", "-c", "1", "-s", "u"); pmonErr == nil {
++			applyProcessSMUtilization(processes, devices, pmonOutput)
++		}
++	}
++
++	return GPUInformation{
++		Status:                  GPUStatusReady,
++		DriverVersion:           driver,
++		SampledAt:               sampledAt,
++		Devices:                 devices,
++		Processes:               processes,
++		ProcessAttributionReady: processAttributionReady,
++	}, nil
++}
++
++func parseGPUDevices(data []byte) ([]GPUDevice, string, error) {
++	records, err := readCSV(data)
++	if err != nil {
++		return nil, "", err
++	}
++
++	devices := make([]GPUDevice, 0, len(records))
++	driver := ""
++	for _, record := range records {
++		if len(record) != 8 {
++			return nil, "", fmt.Errorf("unexpected NVIDIA device field count: %d", len(record))
++		}
++		index, err := strconv.Atoi(cleanNvidiaValue(record[0]))
++		if err != nil {
++			return nil, "", fmt.Errorf("invalid NVIDIA device index: %w", err)
++		}
++		totalMiB, err := parseNvidiaUint(record[3])
++		if err != nil {
++			return nil, "", fmt.Errorf("invalid NVIDIA total memory: %w", err)
++		}
++		usedMiB, err := parseNvidiaUint(record[4])
++		if err != nil {
++			return nil, "", fmt.Errorf("invalid NVIDIA used memory: %w", err)
++		}
++		utilization, err := parseNvidiaFloat(record[5])
++		if err != nil {
++			return nil, "", fmt.Errorf("invalid NVIDIA utilization: %w", err)
++		}
++		temperature, err := parseNvidiaFloat(record[6])
++		if err != nil {
++			return nil, "", fmt.Errorf("invalid NVIDIA temperature: %w", err)
++		}
++		uuid := cleanNvidiaValue(record[1])
++		if !strings.HasPrefix(uuid, "GPU-") {
++			return nil, "", fmt.Errorf("invalid NVIDIA GPU UUID")
++		}
++
++		deviceDriver := cleanNvidiaValue(record[7])
++		if driver == "" {
++			driver = deviceDriver
++		} else if driver != deviceDriver {
++			return nil, "", fmt.Errorf("inconsistent NVIDIA driver versions")
++		}
++
++		devices = append(devices, GPUDevice{
++			UUID:               uuid,
++			Index:              index,
++			Name:               cleanNvidiaValue(record[2]),
++			MemoryTotalBytes:   totalMiB * 1024 * 1024,
++			MemoryUsedBytes:    usedMiB * 1024 * 1024,
++			UtilizationPercent: utilization,
++			TemperatureC:       temperature,
++		})
++	}
++
++	return devices, driver, nil
++}
++
++func parseGPUProcesses(data []byte) ([]GPUProcess, error) {
++	records, err := readCSV(data)
++	if err != nil {
++		return nil, err
++	}
++
++	processes := make([]GPUProcess, 0, len(records))
++	for _, record := range records {
++		if len(record) == 1 && cleanNvidiaValue(record[0]) == "" {
++			continue
++		}
++		if len(record) != 3 {
++			return nil, fmt.Errorf("unexpected NVIDIA process field count: %d", len(record))
++		}
++		pid, err := strconv.Atoi(cleanNvidiaValue(record[1]))
++		if err != nil || pid <= 0 {
++			return nil, fmt.Errorf("invalid NVIDIA process PID")
++		}
++		usedMiB, err := parseNvidiaUint(record[2])
++		if err != nil {
++			return nil, fmt.Errorf("invalid NVIDIA process memory: %w", err)
++		}
++		processes = append(processes, GPUProcess{
++			DeviceUUID:      cleanNvidiaValue(record[0]),
++			PID:             pid,
++			MemoryUsedBytes: usedMiB * 1024 * 1024,
++		})
++	}
++	return processes, nil
++}
++
++func applyProcessSMUtilization(processes []GPUProcess, devices []GPUDevice, data []byte) {
++	uuidByIndex := make(map[int]string, len(devices))
++	for _, device := range devices {
++		uuidByIndex[device.Index] = device.UUID
++	}
++
++	for _, rawLine := range strings.Split(string(data), "\n") {
++		line := strings.TrimSpace(rawLine)
++		if line == "" || strings.HasPrefix(line, "#") {
++			continue
++		}
++		fields := strings.Fields(line)
++		if len(fields) < 4 || fields[1] == "-" || fields[3] == "-" {
++			continue
++		}
++		index, indexErr := strconv.Atoi(fields[0])
++		pid, pidErr := strconv.Atoi(fields[1])
++		sm, smErr := strconv.ParseFloat(fields[3], 64)
++		if indexErr != nil || pidErr != nil || smErr != nil {
++			continue
++		}
++		for i := range processes {
++			if processes[i].PID == pid && processes[i].DeviceUUID == uuidByIndex[index] {
++				value := sm
++				processes[i].SMUtilizationPercent = &value
++			}
++		}
++	}
++}
++
++func readCSV(data []byte) ([][]string, error) {
++	reader := csv.NewReader(bytes.NewReader(data))
++	reader.TrimLeadingSpace = true
++	var records [][]string
++	for {
++		record, err := reader.Read()
++		if errors.Is(err, io.EOF) {
++			break
++		}
++		if err != nil {
++			return nil, err
++		}
++		records = append(records, record)
++	}
++	return records, nil
++}
++
++func parseNvidiaUint(value string) (uint64, error) {
++	return strconv.ParseUint(cleanNvidiaValue(value), 10, 64)
++}
++
++func parseNvidiaFloat(value string) (float64, error) {
++	return strconv.ParseFloat(cleanNvidiaValue(value), 64)
++}
++
++func cleanNvidiaValue(value string) string {
++	value = strings.TrimSpace(value)
++	if value == "[N/A]" || value == "N/A" || value == "-" {
++		return ""
++	}
++	return value
++}
++
++func cloneGPUInformation(info GPUInformation) GPUInformation {
++	clone := info
++	clone.Devices = append([]GPUDevice(nil), info.Devices...)
++	clone.Processes = append([]GPUProcess(nil), info.Processes...)
++	return clone
++}
++
++type boundedBuffer struct {
++	buffer bytes.Buffer
++	limit  int
++}
++
++func (b *boundedBuffer) Write(p []byte) (int, error) {
++	remaining := b.limit - b.buffer.Len()
++	if remaining <= 0 {
++		return 0, fmt.Errorf("nvidia-smi output exceeded %d bytes", b.limit)
++	}
++	if len(p) > remaining {
++		_, _ = b.buffer.Write(p[:remaining])
++		return remaining, fmt.Errorf("nvidia-smi output exceeded %d bytes", b.limit)
++	}
++	return b.buffer.Write(p)
++}
++
++func runNvidiaSMI(parent context.Context, args ...string) ([]byte, error) {
++	ctx, cancel := context.WithTimeout(parent, gpuCommandTimeout)
++	defer cancel()
++
++	stdout := &boundedBuffer{limit: gpuOutputLimit}
++	stderr := &boundedBuffer{limit: 16 * 1024}
++	cmd := exec.CommandContext(ctx, "nvidia-smi", args...)
++	cmd.Stdout = stdout
++	cmd.Stderr = stderr
++	if err := cmd.Run(); err != nil {
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		message := strings.TrimSpace(stderr.buffer.String())
++		if message != "" {
++			return nil, fmt.Errorf("nvidia-smi failed: %w: %s", err, message)
++		}
++		return nil, err
++	}
++	return append([]byte(nil), stdout.buffer.Bytes()...), nil
++}
+diff --git a/upstream/system/gpu_test.go b/patched/system/gpu_test.go
+new file mode 100644
+index 0000000..16712da
+--- /dev/null
++++ b/patched/system/gpu_test.go
+@@ -0,0 +1,99 @@
++package system
++
++import (
++	"context"
++	"os/exec"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestParseGPUDevicesAndProcesses(t *testing.T) {
++	devices, driver, err := parseGPUDevices([]byte("0, GPU-test, NVIDIA RTX, 8192, 1024, 25, 55, 595.80\n"))
++	require.NoError(t, err)
++	require.Len(t, devices, 1)
++	assert.Equal(t, "595.80", driver)
++	assert.Equal(t, uint64(8192*1024*1024), devices[0].MemoryTotalBytes)
++	assert.Equal(t, uint64(1024*1024*1024), devices[0].MemoryUsedBytes)
++
++	processes, err := parseGPUProcesses([]byte("GPU-test, 4242, 768\n"))
++	require.NoError(t, err)
++	require.Len(t, processes, 1)
++	applyProcessSMUtilization(processes, devices, []byte("0 4242 C 41 0 0 0 0 local-ai\n"))
++	require.NotNil(t, processes[0].SMUtilizationPercent)
++	assert.Equal(t, 41.0, *processes[0].SMUtilizationPercent)
++}
++
++func TestGPUCollectorCachesAndRejectsStaleSamples(t *testing.T) {
++	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
++	deviceCalls := 0
++	collector := NewGPUCollector(func(_ context.Context, args ...string) ([]byte, error) {
++		joined := strings.Join(args, " ")
++		if strings.Contains(joined, "--query-gpu") {
++			deviceCalls++
++			if deviceCalls > 1 {
++				return nil, exec.ErrNotFound
++			}
++			return []byte("0, GPU-test, NVIDIA RTX, 8192, 1024, 25, 55, 595.80\n"), nil
++		}
++		return []byte{}, nil
++	})
++	collector.now = func() time.Time { return now }
++
++	first := collector.Snapshot(context.Background())
++	assert.Equal(t, GPUStatusReady, first.Status)
++	require.Len(t, first.Devices, 1)
++
++	now = now.Add(500 * time.Millisecond)
++	cached := collector.Snapshot(context.Background())
++	assert.Equal(t, GPUStatusReady, cached.Status)
++	assert.Equal(t, 1, deviceCalls)
++
++	now = now.Add(2 * time.Second)
++	stale := collector.Snapshot(context.Background())
++	assert.Equal(t, GPUStatusStale, stale.Status)
++	require.Len(t, stale.Devices, 1)
++	staleCached := collector.Snapshot(context.Background())
++	assert.Equal(t, GPUStatusStale, staleCached.Status)
++	assert.Equal(t, 2, deviceCalls)
++
++	now = now.Add(6 * time.Second)
++	rejected := collector.Snapshot(context.Background())
++	assert.Equal(t, GPUStatusUnavailable, rejected.Status)
++	assert.Empty(t, rejected.Devices)
++}
++
++func TestGPUCollectorNeverInventsProcessAttribution(t *testing.T) {
++	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
++	collector := NewGPUCollector(func(_ context.Context, args ...string) ([]byte, error) {
++		joined := strings.Join(args, " ")
++		switch {
++		case strings.Contains(joined, "--query-gpu"):
++			return []byte("0, GPU-test, NVIDIA RTX, 8192, 1024, 25, 55, 595.80\n"), nil
++		case strings.Contains(joined, "--query-compute-apps"):
++			return []byte("malformed-process-row\n"), nil
++		default:
++			return []byte{}, nil
++		}
++	})
++	collector.now = func() time.Time { return now }
++
++	malformed := collector.Snapshot(context.Background())
++	assert.Equal(t, GPUStatusReady, malformed.Status)
++	assert.False(t, malformed.ProcessAttributionReady)
++	assert.Empty(t, malformed.Processes)
++
++	collector = NewGPUCollector(func(_ context.Context, args ...string) ([]byte, error) {
++		if strings.Contains(strings.Join(args, " "), "--query-gpu") {
++			return []byte("0, GPU-test, NVIDIA RTX, 8192, 1024, 25, 55, 595.80\n"), nil
++		}
++		return []byte{}, nil
++	})
++	collector.now = func() time.Time { return now }
++	empty := collector.Snapshot(context.Background())
++	assert.True(t, empty.ProcessAttributionReady)
++	assert.Empty(t, empty.Processes)
++}
+diff --git a/upstream/system/system.go b/patched/system/system.go
+index d268a35..52e4e41 100644
+--- a/upstream/system/system.go
++++ b/patched/system/system.go
+@@ -1,8 +1,12 @@
+ package system
+ 
+ import (
++	"bufio"
+ 	"context"
++	"os"
+ 	"runtime"
++	"strconv"
++	"strings"
+ 
+ 	"github.com/acobaugh/osrelease"
+ 	"github.com/docker/docker/api/types"
+@@ -12,9 +16,11 @@ import (
+ )
+ 
+ type Information struct {
+-	Version string            `json:"version"`
+-	Docker  DockerInformation `json:"docker"`
+-	System  System            `json:"system"`
++	Version              string            `json:"version"`
++	Docker               DockerInformation `json:"docker"`
++	System               System            `json:"system"`
++	MemoryAvailableBytes uint64            `json:"memory_available_bytes"`
++	GPU                  GPUInformation    `json:"gpu"`
+ }
+ 
+ type DockerInformation struct {
+@@ -89,8 +95,16 @@ func GetSystemInformation() (*Information, error) {
+ 		break
+ 	}
+ 
++	gpu := GetGPUInformation(context.Background())
++	_, gpu.RuntimeReady = info.Runtimes["nvidia"]
++	if gpu.Status == GPUStatusReady && !gpu.RuntimeReady {
++		gpu.Status = GPUStatusRuntimeUnavailable
++	}
++
+ 	return &Information{
+-		Version: Version,
++		Version:              Version,
++		MemoryAvailableBytes: readMemoryAvailableBytes("/proc/meminfo"),
++		GPU:                  gpu,
+ 		Docker: DockerInformation{
+ 			Version: version.Version,
+ 			Cgroups: DockerCgroups{
+@@ -122,6 +136,28 @@ func GetSystemInformation() (*Information, error) {
+ 	}, nil
+ }
+ 
++func readMemoryAvailableBytes(path string) uint64 {
++	f, err := os.Open(path)
++	if err != nil {
++		return 0
++	}
++	defer f.Close()
++
++	scanner := bufio.NewScanner(f)
++	for scanner.Scan() {
++		fields := strings.Fields(scanner.Text())
++		if len(fields) < 2 || fields[0] != "MemAvailable:" {
++			continue
++		}
++		value, err := strconv.ParseUint(fields[1], 10, 64)
++		if err != nil {
++			return 0
++		}
++		return value * 1024
++	}
++	return 0
++}
++
+ func GetDockerInfo(ctx context.Context) (types.Version, system.Info, error) {
+ 	// TODO: find a way to re-use the client from the docker environment.
+ 	c, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+diff --git a/upstream/system/system_dms_test.go b/patched/system/system_dms_test.go
+new file mode 100644
+index 0000000..0d5f620
+--- /dev/null
++++ b/patched/system/system_dms_test.go
+@@ -0,0 +1,16 @@
++package system
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestReadMemoryAvailableBytes(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "meminfo")
++	require.NoError(t, os.WriteFile(path, []byte("MemTotal: 32000000 kB\nMemAvailable: 19000000 kB\n"), 0o600))
++	assert.Equal(t, uint64(19000000*1024), readMemoryAvailableBytes(path))
++}

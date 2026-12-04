@@ -22,6 +22,23 @@ type Stats struct {
 
 	// The current uptime of the container, in milliseconds.
 	Uptime int64 `json:"uptime"`
+
+	// GPU contains shared physical-device telemetry. Device-wide values are
+	// always labelled as shared; server values are nullable unless Docker PID
+	// attribution was verified for this sample.
+	GPU *GPUStats `json:"gpu,omitempty"`
+}
+
+type GPUStats struct {
+	SharedDevice               bool     `json:"shared_device"`
+	DeviceMemoryTotalBytes     uint64   `json:"device_memory_total_bytes"`
+	DeviceMemoryUsedBytes      uint64   `json:"device_memory_used_bytes"`
+	DeviceUtilizationPercent   float64  `json:"device_utilization_percent"`
+	DeviceTemperatureC         float64  `json:"device_temperature_c"`
+	ServerMemoryUsedBytes      *uint64  `json:"server_memory_used_bytes"`
+	ServerSMUtilizationPercent *float64 `json:"server_sm_utilization_percent"`
+	Attribution                string   `json:"attribution"`
+	SampleAgeMilliseconds      int64    `json:"sample_age_ms"`
 }
 
 type NetworkStats struct {

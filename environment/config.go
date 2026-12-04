@@ -9,6 +9,25 @@ type Settings struct {
 	Allocations Allocations
 	Limits      Limits
 	Labels      map[string]string
+	GPU         *GPUConfiguration
+	Network     *ManagedNetworkConfiguration
+}
+
+// GPUConfiguration describes the single physical GPU exposed to a server.
+// Sharing is deliberately advisory: Wings does not schedule, preempt, or
+// terminate containers based on memory targets.
+type GPUConfiguration struct {
+	DeviceUUID      string  `json:"device_uuid"`
+	SharingMode     string  `json:"sharing_mode"`
+	MemoryTargetMiB *uint64 `json:"memory_target_mib,omitempty"`
+	MinHeadroomMiB  *uint64 `json:"min_headroom_mib,omitempty"`
+}
+
+// ManagedNetworkConfiguration selects an administrator-controlled Docker
+// network profile. Wings recognizes only compiled, reviewed profiles and never
+// accepts an arbitrary Docker network name from a server configuration.
+type ManagedNetworkConfiguration struct {
+	Profile string `json:"profile"`
 }
 
 // Defines the actual configuration struct for the environment with all of the settings
@@ -75,6 +94,30 @@ func (c *Configuration) Labels() map[string]string {
 	defer c.mu.RUnlock()
 
 	return c.settings.Labels
+}
+
+// GPU returns a defensive copy of the configured GPU assignment, if any.
+func (c *Configuration) GPU() *GPUConfiguration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.settings.GPU == nil {
+		return nil
+	}
+	gpu := *c.settings.GPU
+	return &gpu
+}
+
+// Network returns a defensive copy of the managed network assignment, if any.
+func (c *Configuration) Network() *ManagedNetworkConfiguration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.settings.Network == nil {
+		return nil
+	}
+	network := *c.settings.Network
+	return &network
 }
 
 // Returns the environment variables associated with this instance.

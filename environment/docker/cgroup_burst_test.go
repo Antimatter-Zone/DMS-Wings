@@ -1,6 +1,71 @@
 package docker
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"github.com/pterodactyl/wings/config"
+	"github.com/pterodactyl/wings/environment"
+)
+
+func TestReconcileCpuBurstOnlyWritesChangedPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		pid              int
+		current, desired int64
+		readError        bool
+		writes           int
+	}{
+		{"disabled baseline stays zero", 42, 0, 0, false, 0},
+		{"enabled baseline stays unchanged", 42, 10000, 10000, false, 0},
+		{"enable burst only", 42, 0, 10000, false, 1},
+		{"change percent only", 42, 10000, 20000, false, 1},
+		{"disable burst only", 42, 10000, 0, false, 1},
+		{"unreadable keeps best effort write", 42, 0, 10000, true, 1},
+		{"stopped container", 0, 0, 10000, false, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			writes := 0
+			err := reconcileCpuBurstValue(test.pid, test.desired, func(pid int) (int64, error) {
+				if test.readError {
+					return 0, errors.New("fixture unavailable")
+				}
+				return test.current, nil
+			}, func(pid int, value int64) error {
+				if pid != test.pid || value != test.desired {
+					t.Fatal("incorrect burst policy write")
+				}
+				writes++
+				return nil
+			})
+			if err != nil || writes != test.writes {
+				t.Fatalf("unexpected result: writes=%d error=%v", writes, err)
+			}
+		})
+	}
+}
+
+func TestConfiguredCpuBurstFollowsGlobalPolicyOnlyChanges(t *testing.T) {
+	cfg := &config.Configuration{AuthenticationToken: "resource-regression-fixture-only"}
+	cfg.Docker.CpuPeriod = 100000
+	config.Set(cfg)
+	e := &Environment{Configuration: environment.NewConfiguration(environment.Settings{Limits: environment.Limits{CpuLimit: 200}}, nil)}
+	if got := e.configuredCpuBurst(); got != 0 {
+		t.Fatalf("disabled policy got %d", got)
+	}
+	config.Update(func(c *config.Configuration) { c.Docker.CpuBurst.Enabled = true; c.Docker.CpuBurst.Percent = 25 })
+	if got := e.configuredCpuBurst(); got != 50000 {
+		t.Fatalf("enabled policy got %d", got)
+	}
+	config.Update(func(c *config.Configuration) { c.Docker.CpuBurst.Percent = 50 })
+	if got := e.configuredCpuBurst(); got != 100000 {
+		t.Fatalf("changed policy got %d", got)
+	}
+	config.Update(func(c *config.Configuration) { c.Docker.CpuBurst.Enabled = false })
+	if got := e.configuredCpuBurst(); got != 0 {
+		t.Fatalf("disabled again got %d", got)
+	}
+}
 
 func TestCpuBurstMicroseconds(t *testing.T) {
 	tests := []struct {

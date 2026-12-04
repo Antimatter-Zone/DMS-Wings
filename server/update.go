@@ -29,6 +29,8 @@ func (s *Server) SyncWithEnvironment() {
 		Allocations: cfg.Allocations,
 		Limits:      cfg.Build,
 		Labels:      cfg.Labels,
+		GPU:         cfg.Container.GPU,
+		Network:     cfg.Container.Network,
 	})
 
 	// For Docker specific environments we also want to update the configured image

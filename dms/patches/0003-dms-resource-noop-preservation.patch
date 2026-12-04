@@ -1,0 +1,427 @@
+diff --git a/upstream/README.md b/patched/README.md
+index f3c8439..90ae9e8 100644
+--- a/upstream/README.md
++++ b/patched/README.md
+@@ -7,6 +7,17 @@ ordered patch series under [`dms/patches`](./dms/patches). Both pristine
+ upstream files and the complete replayed result have explicit manifests; see
+ [`UPSTREAM.md`](./UPSTREAM.md) before refreshing the fork.
+ 
++`1.13.5-dms.2` avoids replaying unchanged Docker resource limits during startup
++or Panel synchronization. This preserves effective cgroup overrides when the
++Docker metadata already matches the requested limits. Genuine limit changes
++still use the existing live-update path. CPU burst policy is reconciled
++separately, so enabling, disabling or changing burst alone still takes effect;
++an already-correct burst value is not rewritten. A real resource update can
++still reapply the configured swap policy. This does not change Panel limits or
++repair a cgroup override that was already reset before the upgrade.
++On cgroup v1, explicit OOM policy keeps the previous update path because live
++OOM-disable changes are not reliably represented in Docker HostConfig.
++
+ ## DMS navigation
+ 
+ - [Fork provenance and refresh procedure](./UPSTREAM.md)
+diff --git a/upstream/environment/docker/cgroup_burst.go b/patched/environment/docker/cgroup_burst.go
+index f75ba59..c63e032 100644
+--- a/upstream/environment/docker/cgroup_burst.go
++++ b/patched/environment/docker/cgroup_burst.go
+@@ -74,15 +74,60 @@ func writeCpuBurst(l *log.Entry, pid int, burst int64) {
+ }
+ 
+ func writeBurstFile(pid int, burst int64) error {
+-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
++	f, err := cpuBurstFile(pid)
+ 	if err != nil {
+ 		return err
+ 	}
+-	f, err := resolveCgroupCpuFile(string(b), cgroupV2())
++	return os.WriteFile(f, []byte(strconv.FormatInt(burst, 10)), 0o644) //nolint:gosec // an existing cgroupfs file, the mode is never applied
++}
++
++func cpuBurstFile(pid int) (string, error) {
++	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
+ 	if err != nil {
+-		return err
++		return "", err
++	}
++	return resolveCgroupCpuFile(string(b), cgroupV2())
++}
++
++func readBurstFile(pid int) (int64, error) {
++	f, err := cpuBurstFile(pid)
++	if err != nil {
++		return 0, err
++	}
++	b, err := os.ReadFile(f)
++	if err != nil {
++		return 0, err
++	}
++	return strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
++}
++
++// reconcileCpuBurstValue keeps burst-only policy changes working when Docker
++// resources are unchanged. Reading an already-correct value causes no write.
++// A failed read retains the previous best-effort write behavior.
++func reconcileCpuBurstValue(pid int, desired int64, read func(int) (int64, error), write func(int, int64) error) error {
++	if pid <= 0 {
++		return nil
++	}
++	if current, err := read(pid); err == nil && current == desired {
++		return nil
++	}
++	return write(pid, desired)
++}
++
++func (e *Environment) configuredCpuBurst() int64 {
++	cfg := config.Get().Docker
++	if !cfg.CpuBurst.Enabled {
++		return 0
++	}
++	quota := e.Configuration.Limits().CpuLimit * cfg.CpuPeriodMicroseconds() / 100
++	return cpuBurstMicroseconds(quota, cfg.CpuBurst.Percent)
++}
++
++func (e *Environment) reconcileCpuBurst(pid int) {
++	desired := e.configuredCpuBurst()
++	if err := reconcileCpuBurstValue(pid, desired, readBurstFile, writeBurstFile); err != nil {
++		logBurstFailure(e.log().WithField("error", err), desired)
+ 	}
+-	return os.WriteFile(f, []byte(strconv.FormatInt(burst, 10)), 0o644) //nolint:gosec // an existing cgroupfs file, the mode is never applied
+ }
+ 
+ // logBurstFailure warns the first time a burst cannot be applied and stays at
+diff --git a/upstream/environment/docker/cgroup_burst_test.go b/patched/environment/docker/cgroup_burst_test.go
+index 1f25a06..abde7a8 100644
+--- a/upstream/environment/docker/cgroup_burst_test.go
++++ b/patched/environment/docker/cgroup_burst_test.go
+@@ -1,6 +1,71 @@
+ package docker
+ 
+-import "testing"
++import (
++	"errors"
++	"testing"
++
++	"github.com/pterodactyl/wings/config"
++	"github.com/pterodactyl/wings/environment"
++)
++
++func TestReconcileCpuBurstOnlyWritesChangedPolicy(t *testing.T) {
++	for _, test := range []struct {
++		name             string
++		pid              int
++		current, desired int64
++		readError        bool
++		writes           int
++	}{
++		{"disabled baseline stays zero", 42, 0, 0, false, 0},
++		{"enabled baseline stays unchanged", 42, 10000, 10000, false, 0},
++		{"enable burst only", 42, 0, 10000, false, 1},
++		{"change percent only", 42, 10000, 20000, false, 1},
++		{"disable burst only", 42, 10000, 0, false, 1},
++		{"unreadable keeps best effort write", 42, 0, 10000, true, 1},
++		{"stopped container", 0, 0, 10000, false, 0},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			writes := 0
++			err := reconcileCpuBurstValue(test.pid, test.desired, func(pid int) (int64, error) {
++				if test.readError {
++					return 0, errors.New("fixture unavailable")
++				}
++				return test.current, nil
++			}, func(pid int, value int64) error {
++				if pid != test.pid || value != test.desired {
++					t.Fatal("incorrect burst policy write")
++				}
++				writes++
++				return nil
++			})
++			if err != nil || writes != test.writes {
++				t.Fatalf("unexpected result: writes=%d error=%v", writes, err)
++			}
++		})
++	}
++}
++
++func TestConfiguredCpuBurstFollowsGlobalPolicyOnlyChanges(t *testing.T) {
++	cfg := &config.Configuration{AuthenticationToken: "resource-regression-fixture-only"}
++	cfg.Docker.CpuPeriod = 100000
++	config.Set(cfg)
++	e := &Environment{Configuration: environment.NewConfiguration(environment.Settings{Limits: environment.Limits{CpuLimit: 200}}, nil)}
++	if got := e.configuredCpuBurst(); got != 0 {
++		t.Fatalf("disabled policy got %d", got)
++	}
++	config.Update(func(c *config.Configuration) { c.Docker.CpuBurst.Enabled = true; c.Docker.CpuBurst.Percent = 25 })
++	if got := e.configuredCpuBurst(); got != 50000 {
++		t.Fatalf("enabled policy got %d", got)
++	}
++	config.Update(func(c *config.Configuration) { c.Docker.CpuBurst.Percent = 50 })
++	if got := e.configuredCpuBurst(); got != 100000 {
++		t.Fatalf("changed policy got %d", got)
++	}
++	config.Update(func(c *config.Configuration) { c.Docker.CpuBurst.Enabled = false })
++	if got := e.configuredCpuBurst(); got != 0 {
++		t.Fatalf("disabled again got %d", got)
++	}
++}
+ 
+ func TestCpuBurstMicroseconds(t *testing.T) {
+ 	tests := []struct {
+diff --git a/upstream/environment/docker/container.go b/patched/environment/docker/container.go
+index baee938..20b1ad3 100644
+--- a/upstream/environment/docker/container.go
++++ b/patched/environment/docker/container.go
+@@ -177,6 +177,17 @@ func (e *Environment) InSituUpdate() error {
+ 		return errors.Wrap(err, "environment/docker: could not inspect container")
+ 	}
+ 
++	resources := e.Configuration.Limits().AsContainerResources()
++	if c.HostConfig != nil && !containerResourcesNeedUpdate(c.HostConfig.Resources, resources, cgroupV2()) {
++		// Replaying identical Docker limits can reset effective cgroup overrides,
++		// including swap, without changing HostConfig. Burst policy is separate
++		// from Docker resources and may have changed on its own.
++		if c.State != nil {
++			e.reconcileCpuBurst(c.State.Pid)
++		}
++		return nil
++	}
++
+ 	// The kernel rejects a CFS quota lower than the current burst, so remove the
+ 	// burst before updating the limits and re-apply it afterwards.
+ 	if c.State != nil {
+@@ -188,7 +199,7 @@ func (e *Environment) InSituUpdate() error {
+ 	//
+ 	// @see https://github.com/moby/moby/issues/41946
+ 	if _, err := e.client.ContainerUpdate(ctx, e.Id, container.UpdateConfig{
+-		Resources: e.Configuration.Limits().AsContainerResources(),
++		Resources: resources,
+ 	}); err != nil {
+ 		return errors.Wrap(err, "environment/docker: could not update container")
+ 	}
+diff --git a/patched/environment/docker/resources.go b/patched/environment/docker/resources.go
+new file mode 100644
+index 0000000..9bf69b2
+--- /dev/null
++++ b/patched/environment/docker/resources.go
+@@ -0,0 +1,45 @@
++package docker
++
++import "github.com/docker/docker/api/types/container"
++
++// containerResourcesNeedUpdate compares only the mutable fields owned by
++// environment.Limits.AsContainerResources. Zero scalars and an empty cpuset
++// are unspecified in Docker's update API, not requests to reset existing limits.
++// Unrelated host settings (GPU requests, devices, ulimits, etc.) are not compared.
++func containerResourcesNeedUpdate(current, desired container.Resources, unified bool) bool {
++	// On v1 a live OOM-disable update is not reliably reflected in HostConfig.
++	// Retain the old update path there rather than suppress a policy reversal.
++	// On v2 the flag is unsupported and nil has the default false meaning.
++	if !unified && desired.OomKillDisable != nil {
++		return true
++	}
++	if desired.Memory != 0 && desired.Memory != current.Memory ||
++		desired.MemoryReservation != 0 && desired.MemoryReservation != current.MemoryReservation ||
++		desired.MemorySwap != 0 && desired.MemorySwap != current.MemorySwap ||
++		desired.BlkioWeight != 0 && desired.BlkioWeight != current.BlkioWeight ||
++		desired.CPUPeriod != 0 && desired.CPUPeriod != current.CPUPeriod ||
++		desired.CPUQuota != 0 && desired.CPUQuota != current.CPUQuota ||
++		desired.CPUShares != 0 && desired.CPUShares != current.CPUShares ||
++		desired.CpusetCpus != "" && desired.CpusetCpus != current.CpusetCpus {
++		return true
++	}
++	if desired.OomKillDisable != nil {
++		// The default when absent is false. A false pointer must not force an
++		// otherwise identical update on hosts which omit this unsupported flag.
++		currentDisabled := current.OomKillDisable != nil && *current.OomKillDisable
++		if *desired.OomKillDisable != currentDisabled {
++			return true
++		}
++	}
++	if desired.PidsLimit != nil {
++		// nil is unspecified and can inherit a daemon limit; it is not the same
++		// as an explicit unlimited request. Both 0 and -1 mean unlimited.
++		if current.PidsLimit == nil {
++			return true
++		}
++		if *desired.PidsLimit != *current.PidsLimit && !(*desired.PidsLimit <= 0 && *current.PidsLimit <= 0) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/patched/environment/docker/resources_test.go b/patched/environment/docker/resources_test.go
+new file mode 100644
+index 0000000..b3ad820
+--- /dev/null
++++ b/patched/environment/docker/resources_test.go
+@@ -0,0 +1,171 @@
++package docker
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/docker/docker/api/types/container"
++	"github.com/docker/docker/client"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/pterodactyl/wings/config"
++	"github.com/pterodactyl/wings/environment"
++)
++
++func resourcePointer[T any](value T) *T { return &value }
++
++func TestContainerResourcesNeedUpdate(t *testing.T) {
++	base := container.Resources{Memory: 2469606195, MemoryReservation: 2147483648, MemorySwap: 2469606195, CPUPeriod: 100000, CPUQuota: 200000, CPUShares: 1024, CpusetCpus: "0-1", BlkioWeight: 500, PidsLimit: resourcePointer(int64(512)), OomKillDisable: resourcePointer(false)}
++	assert.False(t, containerResourcesNeedUpdate(base, base, true))
++	for name, change := range map[string]func(*container.Resources){
++		"memory":      func(r *container.Resources) { r.Memory++ },
++		"reservation": func(r *container.Resources) { r.MemoryReservation++ },
++		"swap":        func(r *container.Resources) { r.MemorySwap = -1 },
++		"cpu period":  func(r *container.Resources) { r.CPUPeriod = 50000 },
++		"cpu quota":   func(r *container.Resources) { r.CPUQuota = -1 },
++		"shares":      func(r *container.Resources) { r.CPUShares = 2048 },
++		"pinning":     func(r *container.Resources) { r.CpusetCpus = "2-3" },
++		"io":          func(r *container.Resources) { r.BlkioWeight = 750 },
++		"pids":        func(r *container.Resources) { r.PidsLimit = resourcePointer(int64(1024)) },
++		"oom":         func(r *container.Resources) { r.OomKillDisable = resourcePointer(true) },
++	} {
++		t.Run(name, func(t *testing.T) {
++			desired := base
++			change(&desired)
++			assert.True(t, containerResourcesNeedUpdate(base, desired, true))
++		})
++	}
++	t.Run("v1 OOM metadata is not authoritative", func(t *testing.T) {
++		for _, disabled := range []bool{false, true} {
++			current, desired := base, base
++			current.OomKillDisable = resourcePointer(disabled)
++			desired.OomKillDisable = resourcePointer(disabled)
++			assert.True(t, containerResourcesNeedUpdate(current, desired, false))
++		}
++	})
++	t.Run("unspecified does not reset host defaults", func(t *testing.T) {
++		assert.False(t, containerResourcesNeedUpdate(base, container.Resources{}, true))
++	})
++	t.Run("nil default oom is false", func(t *testing.T) {
++		current := base
++		current.OomKillDisable = nil
++		assert.False(t, containerResourcesNeedUpdate(current, base, true))
++	})
++	t.Run("explicit unlimited pids is not unspecified", func(t *testing.T) {
++		current, desired := base, base
++		current.PidsLimit = nil
++		desired.PidsLimit = resourcePointer(int64(-1))
++		assert.True(t, containerResourcesNeedUpdate(current, desired, true))
++		current.PidsLimit = resourcePointer(int64(0))
++		assert.False(t, containerResourcesNeedUpdate(current, desired, true))
++	})
++	t.Run("unowned gpu and resource fields do not force replay", func(t *testing.T) {
++		current := base
++		current.DeviceRequests = []container.DeviceRequest{{Driver: "nvidia", DeviceIDs: []string{"GPU-existing"}}}
++		current.CpusetMems = "0"
++		current.MemorySwappiness = resourcePointer(int64(25))
++		assert.False(t, containerResourcesNeedUpdate(current, base, true))
++	})
++}
++
++func testResourceEnvironment(t *testing.T, alter func(*container.Resources), status int) (*Environment, *atomic.Int32, chan container.UpdateConfig) {
++	t.Helper()
++	cfg := &config.Configuration{AuthenticationToken: "resource-regression-fixture-only"}
++	cfg.Docker.CpuPeriod = 100000
++	cfg.Docker.CpuShares = 1024
++	cfg.Docker.ContainerPidLimit = 512
++	config.Set(cfg)
++	limits := environment.Limits{MemoryLimit: 2048, Swap: 0, CpuLimit: 200, Threads: "0-1", IoWeight: 500}
++	current := limits.AsContainerResources()
++	if alter != nil {
++		alter(&current)
++	}
++	var updates atomic.Int32
++	payloads := make(chan container.UpdateConfig, 1)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "application/json")
++		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/unit-server/json") {
++			if status != http.StatusOK {
++				w.WriteHeader(status)
++				_, _ = w.Write([]byte(`{"message":"fixture inspect failure"}`))
++				return
++			}
++			_ = json.NewEncoder(w).Encode(map[string]any{"Id": "unit-server", "HostConfig": &container.HostConfig{Resources: current}, "State": &container.State{Running: true, Pid: 0}})
++			return
++		}
++		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/unit-server/update") {
++			var payload container.UpdateConfig
++			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
++				w.WriteHeader(http.StatusBadRequest)
++				return
++			}
++			updates.Add(1)
++			payloads <- payload
++			_, _ = w.Write([]byte(`{"Warnings":[]}`))
++			return
++		}
++		w.WriteHeader(http.StatusNotFound)
++	}))
++	t.Cleanup(server.Close)
++	cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion("1.51"), client.WithHTTPClient(server.Client()))
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = cli.Close() })
++	e := &Environment{Id: "unit-server", client: cli, Configuration: environment.NewConfiguration(environment.Settings{Limits: limits}, nil)}
++	return e, &updates, payloads
++}
++
++func TestInSituUpdateDoesNotReplayIdenticalDockerResources(t *testing.T) {
++	e, updates, _ := testResourceEnvironment(t, func(r *container.Resources) {
++		r.OomKillDisable = nil
++		r.DeviceRequests = []container.DeviceRequest{{Driver: "nvidia", DeviceIDs: []string{"GPU-existing"}}}
++	}, http.StatusOK)
++	require.NoError(t, e.InSituUpdate())
++	if cgroupV2() {
++		assert.Zero(t, updates.Load(), "unchanged HostConfig must not reapply effective kernel swap limits")
++	} else {
++		assert.EqualValues(t, 1, updates.Load(), "v1 OOM state cannot be proven from HostConfig")
++	}
++}
++
++func TestInSituUpdateAppliesGenuineResourceChanges(t *testing.T) {
++	for name, change := range map[string]func(*container.Resources){
++		"memory":      func(r *container.Resources) { r.Memory++ },
++		"reservation": func(r *container.Resources) { r.MemoryReservation++ },
++		"swap":        func(r *container.Resources) { r.MemorySwap = -1 },
++		"cpu":         func(r *container.Resources) { r.CPUQuota++ },
++		"period":      func(r *container.Resources) { r.CPUPeriod++ },
++		"shares":      func(r *container.Resources) { r.CPUShares++ },
++		"pinning":     func(r *container.Resources) { r.CpusetCpus = "2-3" },
++		"io":          func(r *container.Resources) { r.BlkioWeight++ },
++		"pids":        func(r *container.Resources) { r.PidsLimit = resourcePointer(int64(1024)) },
++		"oom":         func(r *container.Resources) { r.OomKillDisable = resourcePointer(true) },
++	} {
++		t.Run(name, func(t *testing.T) {
++			e, updates, payloads := testResourceEnvironment(t, change, http.StatusOK)
++			if name == "io" && e.Configuration.Limits().AsContainerResources().BlkioWeight == 0 {
++				t.Skip("host cannot apply an IO weight; a zero update is intentionally unspecified")
++			}
++			require.NoError(t, e.InSituUpdate())
++			require.EqualValues(t, 1, updates.Load())
++			assert.Equal(t, e.Configuration.Limits().AsContainerResources(), (<-payloads).Resources)
++		})
++	}
++}
++
++func TestInSituUpdatePreservesInspectFailureBehavior(t *testing.T) {
++	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
++		e, updates, _ := testResourceEnvironment(t, nil, status)
++		err := e.InSituUpdate()
++		if status == http.StatusNotFound {
++			require.NoError(t, err)
++		} else {
++			require.Error(t, err)
++		}
++		assert.Zero(t, updates.Load())
++	}
++}

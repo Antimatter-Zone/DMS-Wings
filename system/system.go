@@ -1,8 +1,12 @@
 package system
 
 import (
+	"bufio"
 	"context"
+	"os"
 	"runtime"
+	"strconv"
+	"strings"
 
 	"github.com/acobaugh/osrelease"
 	"github.com/docker/docker/api/types"
@@ -12,9 +16,12 @@ import (
 )
 
 type Information struct {
-	Version string            `json:"version"`
-	Docker  DockerInformation `json:"docker"`
-	System  System            `json:"system"`
+	Version              string                    `json:"version"`
+	Docker               DockerInformation         `json:"docker"`
+	System               System                    `json:"system"`
+	MemoryAvailableBytes uint64                    `json:"memory_available_bytes"`
+	GPU                  GPUInformation            `json:"gpu"`
+	ManagedNetworks      ManagedNetworkInformation `json:"managed_networks"`
 }
 
 type DockerInformation struct {
@@ -89,8 +96,17 @@ func GetSystemInformation() (*Information, error) {
 		break
 	}
 
+	gpu := GetGPUInformation(context.Background())
+	_, gpu.RuntimeReady = info.Runtimes["nvidia"]
+	if gpu.Status == GPUStatusReady && !gpu.RuntimeReady {
+		gpu.Status = GPUStatusRuntimeUnavailable
+	}
+
 	return &Information{
-		Version: Version,
+		Version:              Version,
+		MemoryAvailableBytes: readMemoryAvailableBytes("/proc/meminfo"),
+		GPU:                  gpu,
+		ManagedNetworks:      GetManagedNetworkInformation(context.Background()),
 		Docker: DockerInformation{
 			Version: version.Version,
 			Cgroups: DockerCgroups{
@@ -120,6 +136,28 @@ func GetSystemInformation() (*Information, error) {
 			OSType:        runtime.GOOS,
 		},
 	}, nil
+}
+
+func readMemoryAvailableBytes(path string) uint64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 2 || fields[0] != "MemAvailable:" {
+			continue
+		}
+		value, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0
+		}
+		return value * 1024
+	}
+	return 0
 }
 
 func GetDockerInfo(ctx context.Context) (types.Version, system.Info, error) {

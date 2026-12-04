@@ -1,4 +1,13 @@
 # Binaries for programs and plugins
+.git
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+/config*.yml
+/config*.yaml
 *.exe
 *.dll
 *.so

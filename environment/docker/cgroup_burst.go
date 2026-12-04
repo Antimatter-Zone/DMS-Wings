@@ -74,15 +74,60 @@ func writeCpuBurst(l *log.Entry, pid int, burst int64) {
 }
 
 func writeBurstFile(pid int, burst int64) error {
+	f, err := cpuBurstFile(pid)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(f, []byte(strconv.FormatInt(burst, 10)), 0o644) //nolint:gosec // an existing cgroupfs file, the mode is never applied
+}
+
+func cpuBurstFile(pid int) (string, error) {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
 	if err != nil {
-		return err
+		return "", err
 	}
-	f, err := resolveCgroupCpuFile(string(b), cgroupV2())
+	return resolveCgroupCpuFile(string(b), cgroupV2())
+}
+
+func readBurstFile(pid int) (int64, error) {
+	f, err := cpuBurstFile(pid)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return os.WriteFile(f, []byte(strconv.FormatInt(burst, 10)), 0o644)
+	b, err := os.ReadFile(f)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+}
+
+// reconcileCpuBurstValue keeps burst-only policy changes working when Docker
+// resources are unchanged. Reading an already-correct value causes no write.
+// A failed read retains the previous best-effort write behavior.
+func reconcileCpuBurstValue(pid int, desired int64, read func(int) (int64, error), write func(int, int64) error) error {
+	if pid <= 0 {
+		return nil
+	}
+	if current, err := read(pid); err == nil && current == desired {
+		return nil
+	}
+	return write(pid, desired)
+}
+
+func (e *Environment) configuredCpuBurst() int64 {
+	cfg := config.Get().Docker
+	if !cfg.CpuBurst.Enabled {
+		return 0
+	}
+	quota := e.Configuration.Limits().CpuLimit * cfg.CpuPeriodMicroseconds() / 100
+	return cpuBurstMicroseconds(quota, cfg.CpuBurst.Percent)
+}
+
+func (e *Environment) reconcileCpuBurst(pid int) {
+	desired := e.configuredCpuBurst()
+	if err := reconcileCpuBurstValue(pid, desired, readBurstFile, writeBurstFile); err != nil {
+		logBurstFailure(e.log().WithField("error", err), desired)
+	}
 }
 
 // logBurstFailure warns the first time a burst cannot be applied and stays at

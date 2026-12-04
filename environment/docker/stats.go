@@ -90,6 +90,10 @@ func (e *Environment) pollResources(ctx context.Context) error {
 				st.Network.TxBytes += nw.TxBytes
 			}
 
+			if gpu := e.Configuration.GPU(); gpu != nil {
+				st.GPU = e.collectGPUStats(ctx, gpu.DeviceUUID)
+			}
+
 			e.Events().Publish(environment.ResourceEvent, st)
 		}
 	}
